@@ -52,6 +52,7 @@ type StreamableHTTPHandler struct {
 
 	mu       sync.Mutex
 	sessions map[string]*sessionInfo // keyed by session ID
+	restores map[string]*restoreCall // keyed by session ID
 }
 
 type sessionInfo struct {
@@ -145,7 +146,13 @@ type StreamableHTTPOptions struct {
 	// [SEP-2567]: https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2567
 	Stateless bool
 
-	// TODO(#148): support session retention (?)
+	// SessionStore enables durable recovery of stateful HTTP sessions.
+	//
+	// It is ignored when Stateless is true. When nil, sessions remain local to
+	// this handler and an unknown Mcp-Session-Id returns HTTP 404.
+	// SessionStore restores protocol initialization and logging state, but not
+	// application or resource subscriptions.
+	SessionStore SessionStore
 
 	// JSONResponse causes streamable responses to return application/json rather
 	// than text/event-stream ([§2.1.5] of the spec).
@@ -236,6 +243,9 @@ func NewStreamableHTTPHandler(getServer func(*http.Request) *Server, opts *Strea
 	}
 	if opts != nil {
 		h.opts = *opts
+	}
+	if h.opts.SessionStore != nil && !h.opts.Stateless {
+		h.restores = make(map[string]*restoreCall)
 	}
 
 	h.opts.Logger = ensureLogger(h.opts.Logger)
@@ -577,18 +587,14 @@ func (h *StreamableHTTPHandler) lookupSession(w http.ResponseWriter, req *http.R
 	h.mu.Lock()
 	info = h.sessions[sessionID]
 	h.mu.Unlock()
-	if info == nil {
+	if info != nil {
+		return checkSessionUser(w, req, info)
+	}
+	if h.opts.SessionStore == nil || h.opts.Stateless {
 		http.Error(w, "session not found", http.StatusNotFound)
 		return nil, false
 	}
-	if info.userID != "" {
-		tokenInfo := auth.TokenInfoFromContext(req.Context())
-		if tokenInfo == nil || tokenInfo.UserID != info.userID {
-			http.Error(w, "session user mismatch", http.StatusForbidden)
-			return nil, false
-		}
-	}
-	return info, true
+	return h.lookupStoredSession(w, req, sessionID)
 }
 
 // serveStatefulGET handles GET requests for standalone SSE streams.
@@ -627,6 +633,13 @@ func (h *StreamableHTTPHandler) serveStatefulDELETE(w http.ResponseWriter, req *
 		return
 	}
 
+	if h.opts.SessionStore != nil {
+		if err := h.opts.SessionStore.Delete(req.Context(), sessionID); err != nil {
+			h.opts.Logger.Error("failed to delete durable session", "session_id", sessionID, "error", err)
+			http.Error(w, "failed to delete session", http.StatusInternalServerError)
+			return
+		}
+	}
 	sessInfo.session.Close()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -700,18 +713,16 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 		return
 	}
 
-	connectOpts := &ServerSessionOptions{
-		onClose: func() {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			if info, ok := h.sessions[transport.SessionID]; ok {
-				info.stopTimer()
-				delete(h.sessions, transport.SessionID)
-				if h.onTransportDeletion != nil {
-					h.onTransportDeletion(transport.SessionID)
-				}
-			}
-		},
+	var userID string
+	if tokenInfo := auth.TokenInfoFromContext(req.Context()); tokenInfo != nil {
+		userID = tokenInfo.UserID
+	}
+	connectOpts := &ServerSessionOptions{State: new(ServerSessionState)}
+	if h.opts.SessionStore != nil {
+		connectOpts.persistState = h.persistSessionState(sessionID, userID)
+	}
+	connectOpts.onClose = func() {
+		h.evictLocalSession(sessionID, transport)
 	}
 
 	// Pass req.Context() here, to allow middleware to add context values.
@@ -723,30 +734,24 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 		http.Error(w, "failed connection", http.StatusInternalServerError)
 		return
 	}
-	// Capture the user ID from the token info to enable session hijacking
-	// prevention on subsequent requests.
-	var userID string
-	if tokenInfo := auth.TokenInfoFromContext(req.Context()); tokenInfo != nil {
-		userID = tokenInfo.UserID
-	}
 	sessInfo := &sessionInfo{
 		session:   session,
 		transport: transport,
 		userID:    userID,
 	}
 
-	if h.opts.SessionTimeout > 0 {
-		sessInfo.timeout = h.opts.SessionTimeout
-		sessInfo.timer = time.AfterFunc(sessInfo.timeout, func() {
-			sessInfo.session.Close()
-		})
-	}
 	h.mu.Lock()
 	h.sessions[transport.SessionID] = sessInfo
 	h.mu.Unlock()
+	h.startSessionTimer(sessionID, sessInfo)
 	defer func() {
 		// If initialization failed, clean up the session (#578).
 		if session.InitializeParams() == nil {
+			if h.opts.SessionStore != nil {
+				if err := h.opts.SessionStore.Delete(context.Background(), sessionID); err != nil {
+					h.opts.Logger.Error("failed to delete uninitialized durable session", "session_id", sessionID, "error", err)
+				}
+			}
 			session.Close()
 		}
 	}()

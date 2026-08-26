@@ -881,7 +881,7 @@ func (s *Server) getPrompt(ctx context.Context, req *GetPromptRequest) (*GetProm
 // the server's capabilities, the server's identity, and the server's
 // instructions, allowing clients to negotiate without performing the legacy
 // initialize handshake.
-func (s *Server) discover(_ context.Context, req *ServerRequest[*DiscoverParams]) (*DiscoverResult, error) {
+func (s *Server) discover(ctx context.Context, req *ServerRequest[*DiscoverParams]) (*DiscoverResult, error) {
 	req.Session.mu.Lock()
 	versions := req.Session.supportedVersions
 	req.Session.mu.Unlock()
@@ -904,9 +904,11 @@ func (s *Server) discover(_ context.Context, req *ServerRequest[*DiscoverParams]
 	// InitializeParams nil lets serveStatefulPOST's safety-net cleanup
 	// close it instead of leaking.
 	if supportedVersion := negotiateMutuallySupportedVersion(versions); supportedVersion >= protocolVersion20260728 {
-		req.Session.updateState(func(state *ServerSessionState) {
+		if err := req.Session.updateState(ctx, func(state *ServerSessionState) {
 			state.InitializeParams = init
-		})
+		}); err != nil {
+			return nil, err
+		}
 	}
 	res := &DiscoverResult{
 		SupportedVersions: versions,
@@ -1360,7 +1362,8 @@ func (s *Server) disconnect(cc *ServerSession) {
 type ServerSessionOptions struct {
 	State *ServerSessionState
 
-	onClose func() // used to clean up associated resources
+	persistState func(context.Context, ServerSessionState) error
+	onClose      func() // used to clean up associated resources
 }
 
 // Connect connects the MCP server over the given transport and starts handling
@@ -1373,9 +1376,11 @@ type ServerSessionOptions struct {
 // If opts.State is non-nil, it is the initial state for the server.
 func (s *Server) Connect(ctx context.Context, t Transport, opts *ServerSessionOptions) (*ServerSession, error) {
 	var state *ServerSessionState
+	var persistState func(context.Context, ServerSessionState) error
 	var onClose func()
 	if opts != nil {
 		state = opts.State
+		persistState = opts.persistState
 		onClose = opts.onClose
 	}
 
@@ -1398,6 +1403,7 @@ func (s *Server) Connect(ctx context.Context, t Transport, opts *ServerSessionOp
 	// but without the lock the Go memory model gives the read goroutine no
 	// guarantee of seeing this write, and -race flags it.
 	ss.mu.Lock()
+	ss.persistState = persistState
 	ss.supportedVersions = filterSupportedVersions(t)
 	ss.mu.Unlock()
 
@@ -1418,13 +1424,15 @@ func (ss *ServerSession) initialized(ctx context.Context, params *InitializedPar
 		params = new(InitializedParams)
 	}
 	var wasInit, wasInitd bool
-	ss.updateState(func(state *ServerSessionState) {
+	if err := ss.updateState(ctx, func(state *ServerSessionState) {
 		wasInit = state.InitializeParams != nil
 		wasInitd = state.InitializedParams != nil
 		if wasInit && !wasInitd {
 			state.InitializedParams = params
 		}
-	})
+	}); err != nil {
+		return nil, err
+	}
 
 	if !wasInit {
 		ss.server.opts.Logger.Error("initialized before initialize")
@@ -1498,8 +1506,9 @@ type ServerSession struct {
 	// the SEP-2575 server/discover handler.
 	supportedVersions []string
 
-	mu    sync.Mutex
-	state ServerSessionState
+	mu           sync.Mutex
+	state        ServerSessionState
+	persistState func(context.Context, ServerSessionState) error
 	// listenIDs holds the request IDs of in-flight subscriptions/listen
 	// handlers on this session. subscriptions/listen parks on ctx.Done until
 	// cancelled, so ServerSession.Close must cancel these contexts explicitly
@@ -1508,14 +1517,22 @@ type ServerSession struct {
 	listenIDs []jsonrpc.ID
 }
 
-func (ss *ServerSession) updateState(mut func(*ServerSessionState)) {
+func (ss *ServerSession) updateState(ctx context.Context, mut func(*ServerSessionState)) error {
 	ss.mu.Lock()
-	mut(&ss.state)
-	copy := ss.state
+	next := ss.state
+	mut(&next)
+	if ss.persistState != nil {
+		if err := ss.persistState(ctx, next); err != nil {
+			ss.mu.Unlock()
+			return err
+		}
+	}
+	ss.state = next
 	ss.mu.Unlock()
 	if c, ok := ss.mcpConn.(serverConnection); ok {
-		c.sessionUpdated(copy)
+		c.sessionUpdated(next)
 	}
+	return nil
 }
 
 // hasInitialized reports whether the server has received the initialized
@@ -1933,9 +1950,11 @@ func (ss *ServerSession) handle(ctx context.Context, req *jsonrpc.Request) (any,
 			return nil, fmt.Errorf("method %q is invalid during session initialization", req.Method)
 		}
 		if !initialized && validatedMeta.usesNewProtocol && validatedMeta.initializeParams != nil {
-			ss.updateState(func(state *ServerSessionState) {
+			if err := ss.updateState(ctx, func(state *ServerSessionState) {
 				state.InitializeParams = validatedMeta.initializeParams
-			})
+			}); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -2022,12 +2041,14 @@ func (ss *ServerSession) initialize(ctx context.Context, params *InitializeParam
 		return nil, fmt.Errorf("%w: \"params\" must be be provided", jsonrpc2.ErrInvalidParams)
 	}
 	var wasInit bool
-	ss.updateState(func(state *ServerSessionState) {
+	if err := ss.updateState(ctx, func(state *ServerSessionState) {
 		wasInit = state.InitializeParams != nil
 		if !wasInit {
 			state.InitializeParams = params
 		}
-	})
+	}); err != nil {
+		return nil, err
+	}
 	if wasInit {
 		ss.server.opts.Logger.Error("duplicate initialize request")
 		return nil, fmt.Errorf("duplicate %q received", methodInitialize)
@@ -2057,10 +2078,12 @@ func (ss *ServerSession) cancel(context.Context, *CancelledParams) (Result, erro
 	return nil, nil
 }
 
-func (ss *ServerSession) setLevel(_ context.Context, params *SetLoggingLevelParams) (*emptyResult, error) {
-	ss.updateState(func(state *ServerSessionState) {
+func (ss *ServerSession) setLevel(ctx context.Context, params *SetLoggingLevelParams) (*emptyResult, error) {
+	if err := ss.updateState(ctx, func(state *ServerSessionState) {
 		state.LogLevel = params.Level
-	})
+	}); err != nil {
+		return nil, err
+	}
 	ss.server.opts.Logger.Info("client log level set", "level", params.Level)
 	return &emptyResult{}, nil
 }

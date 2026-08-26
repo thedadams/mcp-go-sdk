@@ -317,6 +317,28 @@ implementation.
 > `2026-07-28` sessions, a broken response stream loses the in-flight request
 > and the client must re-issue it as a new request with a new ID.
 
+#### Durable legacy sessions
+
+Stateful Streamable HTTP sessions are local to one handler by default. For
+legacy clients that must survive the loss of that handler, set
+`StreamableHTTPOptions.SessionStore` to a durable shared implementation. When a
+request reaches a new handler with an unknown `Mcp-Session-Id`, the handler
+loads the stored protocol state and reconstructs the session without requiring
+another `initialize` handshake. `MemorySessionStore` is available for tests and
+simple examples; production implementations should expire abandoned sessions
+according to their own retention policy.
+
+`SessionStore` and `EventStore` have separate responsibilities. A shared
+`SessionStore` restores initialization state and the session log level. A
+shared `EventStore` is still required to replay SSE events using
+`Last-Event-ID`.
+
+Requests for one session must have a single active owner. Durable recovery does
+not coordinate active replicas and cannot restore in-flight calls, pending
+sampling or elicitation requests, or application and resource subscriptions.
+This feature exists for backward compatibility with legacy stateful clients;
+traffic using protocol version `2026-07-28` or later should remain stateless.
+
 #### Stateless Mode
 
 The streamable server supports a _stateless mode_ by setting
